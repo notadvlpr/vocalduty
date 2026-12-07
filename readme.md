@@ -25,7 +25,7 @@ Originally conceived as an attempt to bring synthesizer-style Pulse-Width Modula
 
 ## Roadmap
 
-* Stabilize the pitch tracker, cycle-capture smoothing, and all-pole LPC reconstruction to eliminate violent chirps and make the effect more musical and predictable on vocals.
+* Transition to a Hann-windowed STFT spectral analysis and single-cycle vocal wavetable reconstruction engine—eliminating time-domain tracking chirps while enabling cleaner, musical vocal PWM and vocal Hard Sync.
 * Export and ship native **VST3** and **CLAP** builds in a future release.
 * Add also a sync capability so you can recreate hard sync sound on vocals.
 * Making UI more proffesional.
