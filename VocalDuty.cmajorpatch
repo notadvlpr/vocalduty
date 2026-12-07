@@ -1,0 +1,16 @@
+{
+    "CmajorVersion": 1,
+    "ID": "com.handsup.vocalpwm",
+    "version": "1.0.0",
+    "name": "VocalDuty",
+    "description": "Real-time zero-allocation pitch-synchronous vocal synthesizer and CZ phase-distortion PWM wave-shaper with LPC formant preservation and consonant bypass.",
+    "category": "Effect",
+    "manufacturer": "AI",
+    "isInstrument": false,
+    "source": "VocalDuty.cmajor",
+    "view": {
+        "src": "index.js",
+        "width": 840,
+        "height": 460
+    }
+}

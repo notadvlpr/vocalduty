@@ -1,0 +1,1060 @@
+// ============================================================================
+// VocalDuty — Real-Time Zero-Allocation Vocal Synthesizer & Wave-Shaper
+// ============================================================================
+
+namespace VocalPWM
+{
+    struct LPCCoeffs
+    {
+        float[12] a;
+    }
+
+    // ------------------------------------------------------------------------
+    // Helper: 2nd-Order Biquad Filter (Direct Form II Transposed)
+    // ------------------------------------------------------------------------
+    struct Biquad
+    {
+        float b0, b1, b2, a1, a2;
+        float z1, z2;
+
+        void reset()
+        {
+            this.z1 = 0.0f;
+            this.z2 = 0.0f;
+        }
+
+        void setLowpassButterworth (float fc, float fs)
+        {
+            float safeFc = clamp (fc, 20.0f, fs * 0.45f);
+            float w0 = float (twoPi) * safeFc / fs;
+            float cosW0 = cos (w0);
+            float sinW0 = sin (w0);
+            // Q = 1 / sqrt(2) for Butterworth (cascaded x2 = Linkwitz-Riley 4th order)
+            float alpha = sinW0 * 0.70710678f;
+            float invA0 = 1.0f / (1.0f + alpha);
+
+            this.b0 = ((1.0f - cosW0) * 0.5f) * invA0;
+            this.b1 = (1.0f - cosW0) * invA0;
+            this.b2 = this.b0;
+            this.a1 = (-2.0f * cosW0) * invA0;
+            this.a2 = (1.0f - alpha) * invA0;
+        }
+
+        void setHighpassButterworth (float fc, float fs)
+        {
+            float safeFc = clamp (fc, 20.0f, fs * 0.45f);
+            float w0 = float (twoPi) * safeFc / fs;
+            float cosW0 = cos (w0);
+            float sinW0 = sin (w0);
+            float alpha = sinW0 * 0.70710678f;
+            float invA0 = 1.0f / (1.0f + alpha);
+
+            this.b0 = ((1.0f + cosW0) * 0.5f) * invA0;
+            this.b1 = -(1.0f + cosW0) * invA0;
+            this.b2 = this.b0;
+            this.a1 = (-2.0f * cosW0) * invA0;
+            this.a2 = (1.0f - alpha) * invA0;
+        }
+
+        float process (float x)
+        {
+            float y = this.b0 * x + this.z1;
+            this.z1 = this.b1 * x - this.a1 * y + this.z2;
+            this.z2 = this.b2 * x - this.a2 * y;
+
+            // Denormal protection
+            if (abs (this.z1) < 1.0e-20f) this.z1 = 0.0f;
+            if (abs (this.z2) < 1.0e-20f) this.z2 = 0.0f;
+            return y;
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4th-Order Linkwitz-Riley Crossover (Two Cascaded 2nd-Order Butterworth Stages)
+    // ------------------------------------------------------------------------
+    struct LR4Crossover
+    {
+        Biquad lp1, lp2;
+        Biquad hp1, hp2;
+        float lastFc;
+
+        void setup (float fc, float fs)
+        {
+            this.lastFc = -1.0f;
+            this.lp1.reset();
+            this.lp2.reset();
+            this.hp1.reset();
+            this.hp2.reset();
+            this.update (fc, fs);
+        }
+
+        void update (float fc, float fs)
+        {
+            if (abs (fc - this.lastFc) > 0.05f)
+            {
+                this.lastFc = fc;
+                this.lp1.setLowpassButterworth (fc, fs);
+                this.lp2.setLowpassButterworth (fc, fs);
+                this.hp1.setHighpassButterworth (fc, fs);
+                this.hp2.setHighpassButterworth (fc, fs);
+            }
+        }
+
+        float processLow (float x)
+        {
+            return this.lp2.process (this.lp1.process (x));
+        }
+
+        float processHigh (float x)
+        {
+            return this.hp2.process (this.hp1.process (x));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Parameter Smoother (2 ms One-Pole Lowpass for Clean Bitwig LFO/Audio-Rate Mod)
+// ----------------------------------------------------------------------------
+processor ParamSmoother
+{
+    input event float pwmDutyIn;
+    input event float pdModeIn;
+    input event float pdAmountIn;
+    input event float formantPreserveIn;
+    input event float retuneSpeedIn;
+    input event float pitchFlattenIn;
+    input event float rootNoteIn;
+    input event float scaleTypeIn;
+    input event float consonantProtectIn;
+    input event float consonantFreqIn;
+    input event float dryWetIn;
+
+    output stream float pwmDutyOut;
+    output stream float pdModeOut;
+    output stream float pdAmountOut;
+    output stream float formantPreserveOut;
+    output stream float retuneSpeedOut;
+    output stream float pitchFlattenOut;
+    output stream float rootNoteOut;
+    output stream float scaleTypeOut;
+    output stream float consonantProtectOut;
+    output stream float consonantFreqOut;
+    output stream float dryWetOut;
+
+    float targetPwmDuty         = 0.50f;
+    float targetPdMode          = 1.0f;
+    float targetPdAmount        = 0.40f;
+    float targetFormantPreserve = 0.75f;
+    float targetRetuneSpeed     = 0.0f;
+    float targetPitchFlatten    = 0.90f;
+    float targetRootNote        = 0.0f;
+    float targetScaleType       = 2.0f;
+    float targetConsonantProt   = 0.85f;
+    float targetConsonantFreq   = 3800.0f;
+    float targetDryWet          = 1.0f;
+
+    float curPwmDuty            = 0.50f;
+    float curPdAmount           = 0.40f;
+    float curFormantPreserve    = 0.75f;
+    float curRetuneSpeed        = 0.0f;
+    float curPitchFlatten       = 0.90f;
+    float curConsonantProt      = 0.85f;
+    float curConsonantFreq      = 3800.0f;
+    float curDryWet             = 1.0f;
+
+    float smoothCoeff           = 0.01f;
+
+    event pwmDutyIn         (float v) { targetPwmDuty         = clamp (v, 0.05f, 0.95f); }
+    event pdModeIn          (float v) { targetPdMode          = clamp (rint (v), 0.0f, 2.0f); }
+    event pdAmountIn        (float v) { targetPdAmount        = clamp (v, 0.0f, 1.0f); }
+    event formantPreserveIn (float v) { targetFormantPreserve = clamp (v, 0.0f, 1.0f); }
+    event retuneSpeedIn     (float v) { targetRetuneSpeed     = clamp (v, 0.0f, 100.0f); }
+    event pitchFlattenIn    (float v) { targetPitchFlatten    = clamp (v, 0.0f, 1.0f); }
+    event rootNoteIn        (float v) { targetRootNote        = clamp (rint (v), 0.0f, 11.0f); }
+    event scaleTypeIn       (float v) { targetScaleType       = clamp (rint (v), 0.0f, 2.0f); }
+    event consonantProtectIn(float v) { targetConsonantProt   = clamp (v, 0.0f, 1.0f); }
+    event consonantFreqIn   (float v) { targetConsonantFreq   = clamp (v, 2500.0f, 6000.0f); }
+    event dryWetIn          (float v) { targetDryWet          = clamp (v, 0.0f, 1.0f); }
+
+    void init()
+    {
+        float fs = float (processor.frequency);
+        // 2 ms time constant: alpha = 1 - exp(-1 / (0.002 * fs))
+        smoothCoeff = 1.0f - exp (-1.0f / (0.002f * fs));
+    }
+
+    void main()
+    {
+        loop
+        {
+            curPwmDuty         += smoothCoeff * (targetPwmDuty         - curPwmDuty);
+            curPdAmount        += smoothCoeff * (targetPdAmount        - curPdAmount);
+            curFormantPreserve += smoothCoeff * (targetFormantPreserve - curFormantPreserve);
+            curRetuneSpeed     += smoothCoeff * (targetRetuneSpeed     - curRetuneSpeed);
+            curPitchFlatten    += smoothCoeff * (targetPitchFlatten    - curPitchFlatten);
+            curConsonantProt   += smoothCoeff * (targetConsonantProt   - curConsonantProt);
+            curConsonantFreq   += smoothCoeff * (targetConsonantFreq   - curConsonantFreq);
+            curDryWet          += smoothCoeff * (targetDryWet          - curDryWet);
+
+            pwmDutyOut          <- curPwmDuty;
+            pdModeOut           <- targetPdMode;
+            pdAmountOut         <- curPdAmount;
+            formantPreserveOut  <- curFormantPreserve;
+            retuneSpeedOut      <- curRetuneSpeed;
+            pitchFlattenOut     <- curPitchFlatten;
+            rootNoteOut         <- targetRootNote;
+            scaleTypeOut        <- targetScaleType;
+            consonantProtectOut <- curConsonantProt;
+            consonantFreqOut    <- curConsonantFreq;
+            dryWetOut           <- curDryWet;
+
+            advance();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage A (Part 1): 4th-Order Linkwitz-Riley Spectral Split
+// ----------------------------------------------------------------------------
+processor SpectralSplit
+{
+    input stream float<2> in;
+    input stream float consonantFreqIn;
+
+    output stream float lowOut;
+    output stream float<2> highOut;
+    output stream float monoOut;
+
+    VocalPWM::LR4Crossover lrLeft;
+    VocalPWM::LR4Crossover lrRight;
+
+    void init()
+    {
+        float fs = float (processor.frequency);
+        lrLeft.setup (3800.0f, fs);
+        lrRight.setup (3800.0f, fs);
+    }
+
+    void main()
+    {
+        float fs = float (processor.frequency);
+
+        loop
+        {
+            float fc = consonantFreqIn;
+            lrLeft.update (fc, fs);
+            lrRight.update (fc, fs);
+
+            float<2> x = in;
+            float lowL  = lrLeft.processLow (x[0]);
+            float highL = lrLeft.processHigh (x[0]);
+            float lowR  = lrRight.processLow (x[1]);
+            float highR = lrRight.processHigh (x[1]);
+
+            lowOut  <- 0.5f * (lowL + lowR);
+            highOut <- float<2> (highL, highR);
+            monoOut <- 0.5f * (x[0] + x[1]);
+
+            advance();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage A (Part 2): Unvoiced Consonant Confidence Detector
+// ----------------------------------------------------------------------------
+processor UnvoicedDetector
+{
+    input stream float lowIn;
+    input stream float<2> highIn;
+    input stream float monoIn;
+    input stream float pitchConfIn;
+
+    output stream float unvoicedOut;
+
+    float rmsLowSq      = 0.0f;
+    float rmsHighSq     = 0.0f;
+    float unvoicedEnv   = 0.0f;
+    float prevMonoIn    = 0.0f;
+
+    float alpha5ms      = 0.004f;
+    float alphaAttack   = 0.004f;
+    float alphaRelease  = 0.0014f;
+
+    // 5 ms Zero-Crossing Rate circular buffer (supports up to 192 kHz)
+    float[1024] zcrRing;
+    wrap<1024> zcrWriteIdx;
+    int zcrWindowLen    = 240;
+    float zcrSum        = 0.0f;
+
+    void init()
+    {
+        float fs = float (processor.frequency);
+        alpha5ms     = 1.0f - exp (-1.0f / (0.005f * fs));
+        alphaAttack  = 1.0f - exp (-1.0f / (0.005f * fs));
+        alphaRelease = 1.0f - exp (-1.0f / (0.015f * fs));
+        zcrWindowLen = clamp (int (0.005f * fs), 16, 1023);
+    }
+
+    void main()
+    {
+        float fs = float (processor.frequency);
+
+        loop
+        {
+            float<2> h = highIn;
+            float xLow  = lowIn;
+            float xHigh = 0.5f * (h[0] + h[1]);
+            float xMono = monoIn;
+
+            // 1. Short-window RMS energy ratio R = RMS(x_high) / (RMS(x_low) + eps)
+            rmsLowSq  += alpha5ms * (xLow * xLow   - rmsLowSq);
+            rmsHighSq += alpha5ms * (xHigh * xHigh - rmsHighSq);
+
+            float rmsLow  = sqrt (max (0.0f, rmsLowSq));
+            float rmsHigh = sqrt (max (0.0f, rmsHighSq));
+            float energyRatio = rmsHigh / (rmsLow + 1.0e-5f);
+            float uEnergy = clamp ((energyRatio - 0.15f) / 0.85f, 0.0f, 1.0f);
+
+            // 2. Zero-Crossing Rate over 5 ms sliding window
+            bool crossed = ((xMono >= 0.0f) != (prevMonoIn >= 0.0f));
+            prevMonoIn = xMono;
+            float zcVal = crossed ? 1.0f : 0.0f;
+
+            wrap<1024> oldIdx = wrap<1024> (int (zcrWriteIdx) - zcrWindowLen);
+            zcrSum -= zcrRing[oldIdx];
+            zcrRing[zcrWriteIdx] = zcVal;
+            zcrSum += zcVal;
+            ++zcrWriteIdx;
+            if (zcrSum < 0.0f) zcrSum = 0.0f;
+
+            float zcrFreq = (zcrSum * fs) / (2.0f * float (zcrWindowLen));
+            float uZcr = clamp ((zcrFreq - 1400.0f) / 2600.0f, 0.0f, 1.0f);
+
+            // 3. Periodicity complement from Stage B
+            float uAperiodic = 1.0f - clamp (pitchConfIn, 0.0f, 1.0f);
+
+            // Combined unvoiced confidence U[n] in [0, 1]
+            float uRaw = clamp (0.40f * uEnergy
+                              + 0.30f * uZcr
+                              + 0.30f * uAperiodic
+                              + 0.25f * (uEnergy * uZcr), 0.0f, 1.0f);
+
+            // 5 ms attack / 15 ms release envelope
+            float envCoeff = (uRaw > unvoicedEnv) ? alphaAttack : alphaRelease;
+            unvoicedEnv += envCoeff * (uRaw - unvoicedEnv);
+
+            unvoicedOut <- clamp (unvoicedEnv, 0.0f, 1.0f);
+
+            advance();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage B: Pitch Detection (YIN), Scale Quantizer & Vibrato Flattening
+// ----------------------------------------------------------------------------
+processor PitchTracker
+{
+    input stream float in;
+    input stream float retuneSpeedIn;
+    input stream float pitchFlattenIn;
+    input stream float rootNoteIn;
+    input stream float scaleTypeIn;
+
+    output stream float fDetOut;
+    output stream float fTargetOut;
+    output stream float pitchConfOut;
+
+    // Circular buffer of 2048 samples, hop size 128
+    float[2048] ringBuf;
+    float[1025] yinDiff;
+    wrap<2048> writeIdx;
+    int hopCounter = 0;
+
+    float detectedFreq = 220.0f;
+    float slewedNote   = 57.0f;
+    float pitchConf    = 0.0f;
+
+    void runYIN (float fs)
+    {
+        int tauMin = max (2, int (fs / 1000.0f));
+        int tauMax = min (1024, int (fs / 70.0f));
+        int windowLen = min (1024, 2048 - tauMax - 2);
+
+        // Check signal energy to avoid tracking silence
+        float energySum = 0.0f;
+        for (int j = 0; j < windowLen; ++j)
+        {
+            float s = ringBuf[wrap<2048> (int (writeIdx) - 1 - j)];
+            energySum += s * s;
+        }
+        float rms = sqrt (energySum / float (windowLen));
+        if (rms < 0.0015f)
+        {
+            pitchConf = 0.0f;
+            return;
+        }
+
+        // Cumulative Mean Normalized Difference Function (CMNDF)
+        yinDiff[wrap<1025> (0)] = 1.0f;
+        float runningSum = 0.0f;
+
+        for (int tau = 1; tau <= tauMax; ++tau)
+        {
+            float d = 0.0f;
+            for (int j = 0; j < windowLen; ++j)
+            {
+                float x0 = ringBuf[wrap<2048> (int (writeIdx) - 1 - j)];
+                float x1 = ringBuf[wrap<2048> (int (writeIdx) - 1 - j - tau)];
+                float diff = x0 - x1;
+                d += diff * diff;
+            }
+            runningSum += d;
+            yinDiff[wrap<1025> (tau)] = (runningSum > 1.0e-12f) ? (d * float (tau) / runningSum) : 1.0f;
+        }
+
+        // Absolute threshold search (0.15) for first dip, fallback to global minimum
+        int bestTau = tauMin;
+        float bestVal = 10.0f;
+        bool foundThreshold = false;
+
+        for (int tau = tauMin; tau <= tauMax; ++tau)
+        {
+            float val = yinDiff[wrap<1025> (tau)];
+            if (val < bestVal)
+            {
+                bestVal = val;
+                bestTau = tau;
+            }
+            if (val < 0.15f)
+            {
+                while (tau + 1 <= tauMax && yinDiff[wrap<1025> (tau + 1)] < yinDiff[wrap<1025> (tau)])
+                {
+                    ++tau;
+                }
+                bestTau = tau;
+                bestVal = yinDiff[wrap<1025> (tau)];
+                foundThreshold = true;
+                break;
+            }
+        }
+
+        // Parabolic interpolation for sub-sample period precision
+        float tauInterp = float (bestTau);
+        if (bestTau > tauMin && bestTau < tauMax)
+        {
+            float s0 = yinDiff[wrap<1025> (bestTau - 1)];
+            float s1 = yinDiff[wrap<1025> (bestTau)];
+            float s2 = yinDiff[wrap<1025> (bestTau + 1)];
+            float denom = 2.0f * (s0 - 2.0f * s1 + s2);
+            if (abs (denom) > 1.0e-12f)
+            {
+                float delta = clamp ((s0 - s2) / denom, -0.5f, 0.5f);
+                tauInterp += delta;
+            }
+        }
+
+        pitchConf = clamp (1.0f - bestVal, 0.0f, 1.0f);
+
+        if (foundThreshold || pitchConf > 0.35f)
+        {
+            detectedFreq = clamp (fs / tauInterp, 70.0f, 1000.0f);
+        }
+    }
+
+    float quantizeToScale (float mDet, int rootNote, int scaleType)
+    {
+        // 12-bit scale masks:
+        // 0 = Chromatic (0xFFF), 1 = Major (0xAB5), 2 = Natural Minor (0x5AD)
+        int scaleMask = 0xFFF;
+        if (scaleType == 1)      scaleMask = 0xAB5;
+        else if (scaleType == 2) scaleMask = 0x5AD;
+
+        int centerNote = int (rint (mDet));
+        float bestDist = 1000.0f;
+        int bestNote = centerNote;
+
+        for (int k = centerNote - 12; k <= centerNote + 12; ++k)
+        {
+            int degree = ((k - rootNote) % 12 + 12) % 12;
+            if (((scaleMask >> degree) & 1) != 0)
+            {
+                float dist = abs (mDet - float (k));
+                if (dist < bestDist)
+                {
+                    bestDist = dist;
+                    bestNote = k;
+                }
+            }
+        }
+        return float (bestNote);
+    }
+
+    void main()
+    {
+        float fs = float (processor.frequency);
+
+        loop
+        {
+            ringBuf[writeIdx] = in;
+            ++writeIdx;
+            ++hopCounter;
+
+            if (hopCounter >= 128)
+            {
+                hopCounter = 0;
+                runYIN (fs);
+            }
+
+            // Convert detected frequency to continuous MIDI note (log2(x) = ln(x) / ln(2))
+            float mDet = 69.0f + 12.0f * log (max (detectedFreq, 20.0f) / 440.0f) * 1.44269504f;
+
+            int rootNote  = int (rint (rootNoteIn));
+            int scaleType = int (rint (scaleTypeIn));
+            float mTarget = quantizeToScale (mDet, rootNote, scaleType);
+
+            // Pitch Flattening (Robotic Lock within +/- 0.65 semitones)
+            float flatten = pitchFlattenIn;
+            float mFlattened = mTarget;
+            if (abs (mDet - mTarget) <= 0.65f)
+            {
+                mFlattened = mDet + flatten * (mTarget - mDet);
+            }
+
+            // Exponential RetuneSpeed slewing (0 ms to 100 ms)
+            float retuneMs = retuneSpeedIn;
+            if (retuneMs <= 0.05f)
+            {
+                slewedNote = mFlattened;
+            }
+            else
+            {
+                float slewCoeff = 1.0f - exp (-1.0f / (0.001f * retuneMs * fs));
+                slewedNote += slewCoeff * (mFlattened - slewedNote);
+            }
+
+            float fTarget = clamp (440.0f * pow (2.0f, (slewedNote - 69.0f) / 12.0f), 50.0f, 2000.0f);
+
+            fDetOut      <- detectedFreq;
+            fTargetOut   <- fTarget;
+            pitchConfOut <- pitchConf;
+
+            advance();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage C: Formant Extraction & Whitening (Order-12 LPC Inverse FIR Filter)
+// ----------------------------------------------------------------------------
+processor LPCAnalyzer
+{
+    input stream float in;
+
+    output stream float excOut;
+    output event VocalPWM::LPCCoeffs coeffsOut;
+
+    float[512] lpcRing;
+    float[512] hammingWin;
+    float[512] windowed;
+    float[13] r;
+    float[13] aTarget;
+    float[13] aSmooth;
+    float[13] aPrev;
+
+    wrap<512> writeIdx;
+    int hopCounter = 0;
+    float coeffSmooth = 0.01f;
+
+    void init()
+    {
+        float fs = float (processor.frequency);
+        coeffSmooth = 1.0f - exp (-1.0f / (0.002f * fs));
+
+        for (int n = 0; n < 512; ++n)
+        {
+            hammingWin[wrap<512> (n)] = 0.54f - 0.46f * cos (float (twoPi) * float (n) / 511.0f);
+        }
+    }
+
+    void computeLPC()
+    {
+        // Apply 512-sample Hamming window to last 512 samples of x_low
+        for (int n = 0; n < 512; ++n)
+        {
+            wrap<512> wn = wrap<512> (n);
+            float s = lpcRing[wrap<512> (int (writeIdx) - 512 + n)];
+            windowed[wn] = s * hammingWin[wn];
+        }
+
+        // Autocorrelation lags r[0..12]
+        for (int lag = 0; lag <= 12; ++lag)
+        {
+            float sum = 0.0f;
+            int limit = 512 - lag;
+            for (int n = 0; n < limit; ++n)
+            {
+                sum += windowed[wrap<512> (n)] * windowed[wrap<512> (n + lag)];
+            }
+            r[wrap<13> (lag)] = sum;
+        }
+
+        // Levinson-Durbin recursion (order p = 12)
+        float err = r[wrap<13> (0)] * 1.0001f + 1.0e-9f;
+        for (int i = 0; i <= 12; ++i)
+        {
+            wrap<13> wi = wrap<13> (i);
+            aTarget[wi] = 0.0f;
+            aPrev[wi]   = 0.0f;
+        }
+        aTarget[wrap<13> (0)] = 1.0f;
+        aPrev[wrap<13> (0)]   = 1.0f;
+
+        for (int m = 1; m <= 12; ++m)
+        {
+            wrap<13> wm = wrap<13> (m);
+            float acc = r[wm];
+            for (int j = 1; j < m; ++j)
+            {
+                acc += aPrev[wrap<13> (j)] * r[wrap<13> (m - j)];
+            }
+
+            float km = clamp (-acc / err, -0.995f, 0.995f);
+            aTarget[wm] = km;
+
+            for (int j = 1; j < m; ++j)
+            {
+                wrap<13> wj = wrap<13> (j);
+                aTarget[wj] = aPrev[wj] + km * aPrev[wrap<13> (m - j)];
+            }
+
+            err *= (1.0f - km * km);
+            if (err < 1.0e-12f) err = 1.0e-12f;
+
+            for (int j = 1; j <= m; ++j)
+            {
+                wrap<13> wj = wrap<13> (j);
+                aPrev[wj] = aTarget[wj];
+            }
+        }
+
+        VocalPWM::LPCCoeffs msg;
+        for (int k = 0; k < 12; ++k)
+        {
+            msg.a[wrap<12> (k)] = aTarget[wrap<13> (k + 1)];
+        }
+        coeffsOut <- msg;
+    }
+
+    void main()
+    {
+        loop
+        {
+            lpcRing[writeIdx] = in;
+            ++writeIdx;
+            ++hopCounter;
+
+            if (hopCounter >= 128)
+            {
+                hopCounter = 0;
+                computeLPC();
+            }
+
+            // Smooth LPC coefficients to avoid frame-boundary clicks
+            for (int k = 1; k <= 12; ++k)
+            {
+                wrap<13> wk = wrap<13> (k);
+                aSmooth[wk] += coeffSmooth * (aTarget[wk] - aSmooth[wk]);
+            }
+
+            // Inverse FIR whitening filter: e[n] = x_low[n] + sum_{k=1..12} a_k * x_low[n - k]
+            float e = lpcRing[wrap<512> (int (writeIdx) - 1)];
+            for (int k = 1; k <= 12; ++k)
+            {
+                e += aSmooth[wrap<13> (k)] * lpcRing[wrap<512> (int (writeIdx) - 1 - k)];
+            }
+
+            excOut <- e;
+            advance();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stages D, E, F: Pitch-Synchronous Cycle Capture, Phase Distortion & Vocal PWM
+// ----------------------------------------------------------------------------
+processor PhaseDistortionPWM
+{
+    input stream float excIn;
+    input stream float fDetIn;
+    input stream float fTargetIn;
+    input stream float unvoicedIn;
+    input stream float pwmDutyIn;
+    input stream float pdModeIn;
+    input stream float pdAmountIn;
+
+    output stream float excShapedOut;
+
+    // Circular excitation history for pitch-synchronous cycle capture
+    float[2048] excHist;
+    wrap<2048> excWriteIdx;
+
+    // Double-buffered single-cycle grain table (up to 1024 samples per cycle)
+    float[2][1024] grainTable;
+    int[2] grainLen;
+    int activeBank  = 0;
+    int pendingBank = 0;
+
+    float peakEnv = 0.01f;
+    int samplesSinceEpoch = 0;
+    float outPhasor = 0.0f;
+
+    void init()
+    {
+        // Seed initial band-limited glottal pulse cycle of 256 samples
+        grainLen[wrap<2> (0)] = 256;
+        grainLen[wrap<2> (1)] = 256;
+        for (int i = 0; i < 256; ++i)
+        {
+            float p = float (i) / 256.0f;
+            float pulse = (1.0f - 2.0f * p) * sin (float (pi) * p);
+            wrap<1024> wi = wrap<1024> (i);
+            grainTable[wrap<2> (0)][wi] = pulse;
+            grainTable[wrap<2> (1)][wi] = pulse;
+        }
+    }
+
+    // Cubic Hermite interpolation on the active pitch-synchronous grain table
+    float readCycleCubic (float normPhase)
+    {
+        wrap<2> bank = wrap<2> (activeBank);
+        int len = max (8, grainLen[bank]);
+        float pos = clamp (normPhase, 0.0f, 0.999999f) * float (len);
+        int i1 = int (floor (pos));
+        float frac = pos - float (i1);
+
+        wrap<1024> i0 = wrap<1024> ((i1 - 1 + len) % len);
+        wrap<1024> w1 = wrap<1024> (i1 % len);
+        wrap<1024> i2 = wrap<1024> ((i1 + 1) % len);
+        wrap<1024> i3 = wrap<1024> ((i1 + 2) % len);
+
+        float y0 = grainTable[bank][i0];
+        float y1 = grainTable[bank][w1];
+        float y2 = grainTable[bank][i2];
+        float y3 = grainTable[bank][i3];
+
+        float c0 = y1;
+        float c1 = 0.5f * (y2 - y0);
+        float c2 = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
+        float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
+
+        return ((c3 * frac + c2) * frac + c1) * frac + c0;
+    }
+
+    // Stage E: CZ-style Phase Distortion (Off / Saw / Square)
+    float distortPhase (float phi, int mode, float amount)
+    {
+        if (mode == 1)
+        {
+            // Vocal-Derived Saw: knee k = 0.5 - 0.45 * PD_Amount
+            float k = 0.5f - 0.45f * amount;
+            if (phi < k)
+                return (0.5f / k) * phi;
+            else
+                return 0.5f + (0.5f / (1.0f - k)) * (phi - k);
+        }
+        else if (mode == 2)
+        {
+            // Vocal-Derived Square: transition width w = 0.5 * (1.0 - 0.92 * PD_Amount)
+            float w = 0.5f * (1.0f - 0.92f * amount);
+            if (phi < w)
+                return (0.5f / w) * phi;
+            else if (phi < 0.5f)
+                return 0.5f;
+            else if (phi < 0.5f + w)
+                return 0.5f + (0.5f / w) * (phi - 0.5f);
+            else
+                return 0.999999f;
+        }
+        return phi;
+    }
+
+    // Stage F: Pitch-Synchronous Vocal PWM with 4-sample cosine edge taper
+    float evaluateShapedSample (float linearPhi, int pdMode, float pdAmount, float duty, float targetPeriodSamples)
+    {
+        float phiPd = distortPhase (linearPhi, pdMode, pdAmount);
+        if (phiPd >= duty)
+            return 0.0f;
+
+        float u = phiPd / duty;
+
+        // 4-sample cosine edge taper at phi_pd = 0 and phi_pd = D
+        float activeSamples = max (4.0f, duty * targetPeriodSamples);
+        float taperWidth = min (0.25f, 4.0f / activeSamples);
+        float edgeWin = 1.0f;
+
+        if (u < taperWidth)
+            edgeWin = 0.5f * (1.0f - cos (float (pi) * (u / taperWidth)));
+        else if (u > 1.0f - taperWidth)
+            edgeWin = 0.5f * (1.0f - cos (float (pi) * ((1.0f - u) / taperWidth)));
+
+        return readCycleCubic (u) * edgeWin;
+    }
+
+    void main()
+    {
+        float fs = float (processor.frequency);
+
+        loop
+        {
+            float e = excIn;
+            excHist[excWriteIdx] = e;
+            ++excWriteIdx;
+            ++samplesSinceEpoch;
+
+            // Stage D1: Glottal Closure Peak Detection & Single-Cycle Capture
+            float tIn = clamp (fs / max (fDetIn, 70.0f), 16.0f, 1020.0f);
+            float absE = abs (e);
+            if (absE > peakEnv)
+                peakEnv += 0.35f * (absE - peakEnv);
+            else
+                peakEnv *= (1.0f - 1.2f / tIn);
+
+            float ePrev1 = excHist[wrap<2048> (int (excWriteIdx) - 2)];
+            float ePrev2 = excHist[wrap<2048> (int (excWriteIdx) - 3)];
+            bool isPeak = (ePrev1 > ePrev2) && (ePrev1 >= e) && (ePrev1 > 0.45f * peakEnv);
+
+            if ((samplesSinceEpoch >= int (0.75f * tIn) && isPeak) || samplesSinceEpoch >= int (1.25f * tIn))
+            {
+                samplesSinceEpoch = 0;
+                int cycleLen = clamp (int (rint (tIn)), 16, 1024);
+                int writeBank = 1 - activeBank;
+                wrap<2> wBank = wrap<2> (writeBank);
+                grainLen[wBank] = cycleLen;
+
+                for (int i = 0; i < cycleLen; ++i)
+                {
+                    grainTable[wBank][wrap<1024> (i)] = excHist[wrap<2048> (int (excWriteIdx) - 1 - cycleLen + i)];
+                }
+                pendingBank = writeBank;
+            }
+
+            // Stage D2: Master Output Phasor
+            float fTarget = max (fTargetIn, 50.0f);
+            float dPhi = fTarget / fs;
+            float tTarget = fs / fTarget;
+
+            outPhasor += dPhi;
+            if (outPhasor >= 1.0f)
+            {
+                outPhasor -= 1.0f;
+                // Swap grain bank strictly at phase boundary for click-free cycles
+                activeBank = pendingBank;
+            }
+
+            // 2x Oversampled Evaluation of Phase Distortion + Vocal PWM
+            int pdMode = int (rint (pdModeIn));
+            float pdAmt = pdAmountIn;
+            float duty = clamp (pwmDutyIn, 0.05f, 0.95f);
+
+            float phiHalf = outPhasor - 0.5f * dPhi;
+            if (phiHalf < 0.0f) phiHalf += 1.0f;
+
+            float s0 = evaluateShapedSample (phiHalf, pdMode, pdAmt, duty, tTarget);
+            float s1 = evaluateShapedSample (outPhasor, pdMode, pdAmt, duty, tTarget);
+            float rawPwm = 0.5f * (s0 + s1);
+
+            // Energy loss compensation: 1 / sqrt(D), safely clamped
+            float dutyGain = min (1.0f / sqrt (duty), 3.5f);
+            float yExc = rawPwm * dutyGain;
+
+            // Crossfade between dry excitation e[n] and shaped y_exc[n] via UnvoicedConfidence
+            float u = unvoicedIn;
+            float excFinal = (1.0f - u) * yExc + u * e;
+
+            excShapedOut <- excFinal;
+            advance();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage G: Formant Reconstruction (Pole-Radius-Scaled IIR) & Output Mix
+// ----------------------------------------------------------------------------
+processor FormantSynth
+{
+    input stream float excIn;
+    input stream float formantPreserveIn;
+    input stream float consonantProtectIn;
+    input stream float consonantFreqIn;
+    input stream float unvoicedIn;
+    input stream float dryWetIn;
+    input stream float<2> consonantHighIn;
+    input stream float<2> dryIn;
+    input event VocalPWM::LPCCoeffs coeffsIn;
+
+    output stream float<2> out;
+
+    float[13] aTarget;
+    float[13] aSmooth;
+    float[16] synthHist;
+    wrap<16> histIdx;
+
+    VocalPWM::LR4Crossover synthSplit;
+    float coeffSmooth = 0.01f;
+
+    event coeffsIn (VocalPWM::LPCCoeffs msg)
+    {
+        for (int k = 0; k < 12; ++k)
+        {
+            aTarget[wrap<13> (k + 1)] = msg.a[wrap<12> (k)];
+        }
+    }
+
+    void init()
+    {
+        float fs = float (processor.frequency);
+        coeffSmooth = 1.0f - exp (-1.0f / (0.002f * fs));
+        synthSplit.setup (3800.0f, fs);
+    }
+
+    void main()
+    {
+        float fs = float (processor.frequency);
+
+        loop
+        {
+            for (int k = 1; k <= 12; ++k)
+            {
+                wrap<13> wk = wrap<13> (k);
+                aSmooth[wk] += coeffSmooth * (aTarget[wk] - aSmooth[wk]);
+            }
+
+            // All-pole IIR synthesis filter with pole-radius scaling a'_k = alpha^k * a_k
+            float alpha = formantPreserveIn;
+            float alphaPow = 1.0f;
+            float ySynth = excIn;
+
+            for (int k = 1; k <= 12; ++k)
+            {
+                alphaPow *= alpha;
+                float prevY = synthHist[wrap<16> (int (histIdx) - k)];
+                ySynth -= (alphaPow * aSmooth[wrap<13> (k)]) * prevY;
+            }
+
+            if (abs (ySynth) < 1.0e-20f) ySynth = 0.0f;
+            ySynth = clamp (ySynth, -8.0f, 8.0f);
+
+            synthHist[histIdx] = ySynth;
+            ++histIdx;
+
+            // Split synth output at ConsonantFreq to attenuate synth high band during consonants
+            synthSplit.update (consonantFreqIn, fs);
+            float synthLow  = synthSplit.processLow (ySynth);
+            float synthHigh = synthSplit.processHigh (ySynth);
+
+            float consonantGate = clamp (consonantProtectIn * unvoicedIn, 0.0f, 1.0f);
+            float<2> xHigh = consonantHighIn;
+
+            float wetL = synthLow + (1.0f - consonantGate) * synthHigh + consonantGate * xHigh[0];
+            float wetR = synthLow + (1.0f - consonantGate) * synthHigh + consonantGate * xHigh[1];
+
+            // Warm soft saturation
+            float satL = tanh (wetL);
+            float satR = tanh (wetR);
+
+            // Final Dry/Wet stereo mix
+            float dw = dryWetIn;
+            float<2> dry = dryIn;
+            out <- float<2> ((1.0f - dw) * dry[0] + dw * satL,
+                             (1.0f - dw) * dry[1] + dw * satR);
+
+            advance();
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Main Plugin Graph (Bitwig Studio Ready)
+// ----------------------------------------------------------------------------
+graph VocalDuty [[ main ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    input event float PWM_Duty         [[ name: "PWM Duty",          group: "Wave Shaper", min: 0.05f,   max: 0.95f,   init: 0.50f,   unit: "%",  step: 0.01f ]];
+    input event float PD_Mode          [[ name: "PD Mode",           group: "Wave Shaper", min: 0.0f,    max: 2.0f,    init: 1.0f,    text: "Off|Saw|Square" ]];
+    input event float PD_Amount        [[ name: "PD Amount",         group: "Wave Shaper", min: 0.0f,    max: 1.0f,    init: 0.40f,   step: 0.01f ]];
+    input event float FormantPreserve  [[ name: "Formant Preserve",  group: "Formant",     min: 0.0f,    max: 1.0f,    init: 0.75f,   step: 0.01f ]];
+    input event float RetuneSpeed      [[ name: "Retune Speed",      group: "Pitch",       min: 0.0f,    max: 100.0f,  init: 0.0f,    unit: "ms", step: 0.1f ]];
+    input event float PitchFlatten     [[ name: "Pitch Flatten",     group: "Pitch",       min: 0.0f,    max: 1.0f,    init: 0.90f,   step: 0.01f ]];
+    input event float RootNote         [[ name: "Root Note",         group: "Pitch",       min: 0.0f,    max: 11.0f,   init: 0.0f,    text: "C|C#|D|D#|E|F|F#|G|G#|A|A#|B" ]];
+    input event float ScaleType        [[ name: "Scale Type",        group: "Pitch",       min: 0.0f,    max: 2.0f,    init: 2.0f,    text: "Chromatic|Major|Minor" ]];
+    input event float ConsonantProtect [[ name: "Consonant Protect", group: "Consonants",  min: 0.0f,    max: 1.0f,    init: 0.85f,   step: 0.01f ]];
+    input event float ConsonantFreq    [[ name: "Consonant Freq",    group: "Consonants",  min: 2500.0f, max: 6000.0f, init: 3800.0f, unit: "Hz", step: 1.0f ]];
+    input event float DryWet           [[ name: "Dry/Wet",           group: "Output",      min: 0.0f,    max: 1.0f,    init: 1.0f,    step: 0.01f ]];
+
+    node params           = ParamSmoother;
+    node spectralSplit    = SpectralSplit;
+    node unvoicedDetector = UnvoicedDetector;
+    node pitchTracker     = PitchTracker;
+    node lpcAnalyzer      = LPCAnalyzer;
+    node phaseDistPWM     = PhaseDistortionPWM;
+    node formantSynth     = FormantSynth;
+
+    // Parameter event routing
+    connection PWM_Duty         -> params.pwmDutyIn;
+    connection PD_Mode          -> params.pdModeIn;
+    connection PD_Amount        -> params.pdAmountIn;
+    connection FormantPreserve  -> params.formantPreserveIn;
+    connection RetuneSpeed      -> params.retuneSpeedIn;
+    connection PitchFlatten     -> params.pitchFlattenIn;
+    connection RootNote         -> params.rootNoteIn;
+    connection ScaleType        -> params.scaleTypeIn;
+    connection ConsonantProtect -> params.consonantProtectIn;
+    connection ConsonantFreq    -> params.consonantFreqIn;
+    connection DryWet           -> params.dryWetIn;
+
+    // Smoothed parameter distribution
+    connection params.consonantFreqOut    -> spectralSplit.consonantFreqIn;
+    connection params.consonantFreqOut    -> formantSynth.consonantFreqIn;
+    connection params.consonantProtectOut -> formantSynth.consonantProtectIn;
+    connection params.retuneSpeedOut      -> pitchTracker.retuneSpeedIn;
+    connection params.pitchFlattenOut     -> pitchTracker.pitchFlattenIn;
+    connection params.rootNoteOut         -> pitchTracker.rootNoteIn;
+    connection params.scaleTypeOut        -> pitchTracker.scaleTypeIn;
+    connection params.pwmDutyOut          -> phaseDistPWM.pwmDutyIn;
+    connection params.pdModeOut           -> phaseDistPWM.pdModeIn;
+    connection params.pdAmountOut         -> phaseDistPWM.pdAmountIn;
+    connection params.formantPreserveOut  -> formantSynth.formantPreserveIn;
+    connection params.dryWetOut           -> formantSynth.dryWetIn;
+
+    // Stage A1: Spectral split
+    connection in -> spectralSplit.in;
+
+    // Stage B & C: Pitch tracking & LPC formant whitening on low band
+    connection spectralSplit.lowOut -> pitchTracker.in;
+    connection spectralSplit.lowOut -> lpcAnalyzer.in;
+
+    // Stage A2: Unvoiced confidence detection (acyclic forward path)
+    connection spectralSplit.lowOut      -> unvoicedDetector.lowIn;
+    connection spectralSplit.highOut     -> unvoicedDetector.highIn;
+    connection spectralSplit.monoOut     -> unvoicedDetector.monoIn;
+    connection pitchTracker.pitchConfOut -> unvoicedDetector.pitchConfIn;
+
+    // Stages D, E, F: Pitch-synchronous cycle capture, Phase Distortion & Vocal PWM
+    connection lpcAnalyzer.excOut           -> phaseDistPWM.excIn;
+    connection pitchTracker.fDetOut         -> phaseDistPWM.fDetIn;
+    connection pitchTracker.fTargetOut      -> phaseDistPWM.fTargetIn;
+    connection unvoicedDetector.unvoicedOut -> phaseDistPWM.unvoicedIn;
+
+    // Stage G: Pole-radius-scaled formant reconstruction & stereo output mix
+    connection phaseDistPWM.excShapedOut    -> formantSynth.excIn;
+    connection lpcAnalyzer.coeffsOut        -> formantSynth.coeffsIn;
+    connection spectralSplit.highOut        -> formantSynth.consonantHighIn;
+    connection unvoicedDetector.unvoicedOut -> formantSynth.unvoicedIn;
+    connection in                           -> formantSynth.dryIn;
+
+    connection formantSynth.out -> out;
+}
